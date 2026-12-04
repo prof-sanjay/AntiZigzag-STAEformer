@@ -57,7 +57,8 @@ time the model runs exactly like the original STAEformer.
 ## How to run
 
 **Quickest: Kaggle.** Open `AntiZigzag_STAEformer_kaggle.ipynb` on Kaggle (GPU T4, Internet On), attach the baseline
-checkpoints as an input dataset, set `REPO_URL`, `SEEDS` and `LAMBDAS` in the first code cell and run all cells. It clones
+checkpoints as an input dataset (`kaggle_input_baselines.zip`: the three trained STAEformer baselines, seeds 42, 7 and 123,
+with their training logs; not stored in this repository), set `REPO_URL`, `SEEDS` and `LAMBDAS` in the first code cell and run all cells. It clones
 this repository and the official STAEformer code, runs every (seed, λ) pair and saves only the results.
 
 **Local setup.** Clone this repository, then the official code into `STAEformer/`:
