@@ -1,0 +1,11 @@
+# Official STAEformer code and data: cloned at run time (see README), not redistributed here
+STAEformer/
+
+# Checkpoints and run outputs
+*.pt
+runs/
+results/
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
