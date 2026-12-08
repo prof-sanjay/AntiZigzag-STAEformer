@@ -1,0 +1,223 @@
+diff --git a/model/STAEformer.py b/model/STAEformer.py
+index c37d495..f6333d0 100644
+--- a/model/STAEformer.py
++++ b/model/STAEformer.py
+@@ -44,30 +44,56 @@ class AttentionLayer(nn.Module):
+         key = self.FC_K(key)
+         value = self.FC_V(value)
+ 
+-        # Qhead, Khead, Vhead (num_heads * batch_size, ..., length, head_dim)
+-        query = torch.cat(torch.split(query, self.head_dim, dim=-1), dim=0)
+-        key = torch.cat(torch.split(key, self.head_dim, dim=-1), dim=0)
+-        value = torch.cat(torch.split(value, self.head_dim, dim=-1), dim=0)
+-
+-        key = key.transpose(
+-            -1, -2
+-        )  # (num_heads * batch_size, ..., head_dim, src_length)
+-
+-        attn_score = (
+-            query @ key
+-        ) / self.head_dim**0.5  # (num_heads * batch_size, ..., tgt_length, src_length)
+-
+-        if self.mask:
+-            mask = torch.ones(
+-                tgt_length, src_length, dtype=torch.bool, device=query.device
+-            ).tril()  # lower triangular part of the matrix
+-            attn_score.masked_fill_(~mask, -torch.inf)  # fill in-place
+-
+-        attn_score = torch.softmax(attn_score, dim=-1)
+-        out = attn_score @ value  # (num_heads * batch_size, ..., tgt_length, head_dim)
+-        out = torch.cat(
+-            torch.split(out, batch_size, dim=0), dim=-1
+-        )  # (batch_size, ..., tgt_length, head_dim * num_heads = model_dim)
++        # ---- ORIGINAL (official STAEformer): full score matrix, commented out ----
++        # # Qhead, Khead, Vhead (num_heads * batch_size, ..., length, head_dim)
++        # query = torch.cat(torch.split(query, self.head_dim, dim=-1), dim=0)
++        # key = torch.cat(torch.split(key, self.head_dim, dim=-1), dim=0)
++        # value = torch.cat(torch.split(value, self.head_dim, dim=-1), dim=0)
++        #
++        # key = key.transpose(
++        #     -1, -2
++        # )  # (num_heads * batch_size, ..., head_dim, src_length)
++        #
++        # attn_score = (
++        #     query @ key
++        # ) / self.head_dim**0.5  # (num_heads * batch_size, ..., tgt_length, src_length)
++        #
++        # if self.mask:
++        #     mask = torch.ones(
++        #         tgt_length, src_length, dtype=torch.bool, device=query.device
++        #     ).tril()  # lower triangular part of the matrix
++        #     attn_score.masked_fill_(~mask, -torch.inf)  # fill in-place
++        #
++        # attn_score = torch.softmax(attn_score, dim=-1)
++        # out = attn_score @ value  # (num_heads * batch_size, ..., tgt_length, head_dim)
++        # out = torch.cat(
++        #     torch.split(out, batch_size, dim=0), dim=-1
++        # )  # (batch_size, ..., tgt_length, head_dim * num_heads = model_dim)
++
++        # ---- MEMORY-EFFICIENT: same maths, softmax(Q K^T / sqrt(head_dim)) V per head ----
++        # torch's scaled_dot_product_attention computes it in blocks, without building the full
++        # (tgt_length x src_length) score matrix (2352 x 2352 per head for spatial attention on GBA).
++        # Needs torch >= 2.1 (scale argument).
++
++        
++        lead = query.shape[:-2]  # (batch_size, ...)
++        h, d = self.num_heads, self.head_dim
++        # split heads: (X, num_heads, length, head_dim); head i = columns i*d .. (i+1)*d, as torch.split above
++        query = query.reshape(-1, tgt_length, h, d).transpose(1, 2)
++        key = key.reshape(-1, src_length, h, d).transpose(1, 2)
++        value = value.reshape(-1, src_length, h, d).transpose(1, 2)
++        # pad head_dim to a multiple of 8 (38 -> 40) so the memory-efficient kernel applies;
++        # zero columns change no dot product and are sliced off after
++        pad = (-d) % 8
++        if pad:
++            query, key, value = (
++                torch.nn.functional.pad(t, (0, pad)) for t in (query, key, value)
++            )
++        out = torch.nn.functional.scaled_dot_product_attention(
++            query, key, value, scale=1.0 / d**0.5, is_causal=bool(self.mask)
++        )  # self.mask: same lower-triangular mask as the original
++        # merge heads: (batch_size, ..., tgt_length, head_dim * num_heads = model_dim)
++        out = out[..., :d].transpose(1, 2).reshape(*lead, tgt_length, h * d)
+ 
+         out = self.out_proj(out)
+ 
+diff --git a/model/STAEformer.yaml b/model/STAEformer.yaml
+index beec3d3..697ef09 100644
+--- a/model/STAEformer.yaml
++++ b/model/STAEformer.yaml
+@@ -14,6 +14,7 @@ METRLA:
+   milestones: [20,30]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 200
+   early_stop: 30
+   use_cl: False
+@@ -53,6 +54,7 @@ PEMSBAY:
+   milestones: [10, 30]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 300
+   early_stop: 20
+   use_cl: False
+@@ -90,6 +92,7 @@ PEMS04:
+   milestones: [15, 30, 50]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 300
+   early_stop: 20
+   use_cl: False
+@@ -128,6 +131,7 @@ PEMS07:
+   milestones: [15, 35, 50]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 300
+   early_stop: 20
+   use_cl: False
+@@ -166,6 +170,7 @@ PEMS08:
+   milestones: [25, 45, 65]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 300
+   early_stop: 30
+   use_cl: False
+@@ -205,6 +210,7 @@ PEMS03:
+   milestones: [15, 30, 40]
+   lr_decay_rate: 0.1
+   batch_size: 16
++  seed: 42
+   max_epochs: 300
+   early_stop: 20
+   use_cl: False
+@@ -226,3 +232,46 @@ PEMS03:
+     num_heads: 4
+     num_layers: 3
+     dropout: 0.1
++
++# Added for this project (not in the official STAEformer repository): LargeST GBA 2021, 5-min, 2352 sensors.
++# Same as PEMS08 except num_nodes (the settings STGformer's code also uses for GBA).
++# Loss: masked MAE (zero targets skipped), set by gba/gba_patch.py, as for METRLA / PEMSBAY.
++# batch_size / max_epochs / early_stop / milestones: to be fixed after the Kaggle benchmark, before any run.
++GBA2021:
++  num_nodes: 2352
++  in_steps: 12
++  out_steps: 12
++
++  train_size: 0.6
++  val_size: 0.2
++
++  time_of_day: True
++  day_of_week: True
++
++  lr: 0.001
++  weight_decay: 0.0015
++  milestones: [4, 8, 11]
++  lr_decay_rate: 0.1
++  batch_size: 8
++  seed: 42
++  max_epochs: 300
++  early_stop: 30
++  use_cl: False
++  cl_step_size: 2500
++
++  model_args:
++    num_nodes: 2352
++    in_steps: 12
++    out_steps: 12
++    steps_per_day: 288
++    input_dim: 3
++    output_dim: 1
++    input_embedding_dim: 24
++    tod_embedding_dim: 24
++    dow_embedding_dim: 24
++    spatial_embedding_dim: 0
++    adaptive_embedding_dim: 80
++    feed_forward_dim: 256
++    num_heads: 4
++    num_layers: 3
++    dropout: 0.1
+diff --git a/model/train.py b/model/train.py
+index cd048e9..917ab30 100644
+--- a/model/train.py
++++ b/model/train.py
+@@ -219,8 +219,13 @@ if __name__ == "__main__":
+     parser.add_argument("-g", "--gpu_num", type=int, default=0)
+     args = parser.parse_args()
+ 
+-    seed = torch.randint(1000, (1,)) # set random seed here
+-    seed_everything(seed)
++    #commented Random seed and assigned fixed seed
++
++    # seed = torch.randint(1000, (1,)) # set random seed here
++    # seed_everything(seed)
++    # set_cpu_num(1)
++
++    # fixed seed: read from the dataset's block in STAEformer.yaml
+     set_cpu_num(1)
+ 
+     GPU_ID = args.gpu_num
+@@ -236,6 +241,9 @@ if __name__ == "__main__":
+         cfg = yaml.safe_load(f)
+     cfg = cfg[dataset]
+ 
++    seed = cfg["seed"]  # fixed seed from STAEformer.yaml (replaces the random seed above)
++    seed_everything(seed)
++
+     # -------------------------------- load model -------------------------------- #
+ 
+     model = STAEformer(**cfg["model_args"])
+@@ -277,7 +285,7 @@ if __name__ == "__main__":
+ 
+     # ---------------------- set loss, optimizer, scheduler ---------------------- #
+ 
+-    if dataset in ("METRLA", "PEMSBAY"):
++    if dataset in ("METRLA", "PEMSBAY", "GBA2021"):  # GBA2021 added: missing readings stored as 0 are masked
+         criterion = MaskedMAELoss()
+     elif dataset in ("PEMS03", "PEMS04", "PEMS07", "PEMS08"):
+         criterion = nn.HuberLoss()

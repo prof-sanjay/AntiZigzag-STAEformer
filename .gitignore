@@ -1,5 +1,10 @@
-# Official STAEformer code and data: cloned at run time (see README), not redistributed here
-STAEformer/
+# STAEformer datasets (e.g. PEMS08): not stored here, copied from the official repository (see README)
+STAEformer/data/
+STAEformer/saved_models/
+STAEformer/logs/
+
+# Prepared datasets (e.g. data/GBA2021, ~0.5 GB): too large for GitHub, uploaded to Kaggle as a dataset
+data/
 
 # Checkpoints and run outputs
 *.pt

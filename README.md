@@ -9,20 +9,24 @@ training objective only: the STAEformer architecture and its inference are uncha
 
 ```
 AntiZigzag-STAEformer/
-├── STAEformer/              OFFICIAL code + PEMS08 data, cloned at run time (github.com/XDZhelheim/STAEformer, commit fc49d39)
-│   ├── model/               STAEformer.py (model), STAEformer.yaml (config), train.py (official training)
+├── STAEformer/              official code (github.com/XDZhelheim/STAEformer, commit fc49d39) with our edits (below)
+│   ├── model/               STAEformer.py (model), STAEformer.yaml (config), train.py (training)
 │   ├── lib/                 data_prepare.py, metrics.py, utils.py
-│   └── data/PEMS08/         data.npz, index.npz
-└── anti_zigzag/             OURS: the proposed method
-    ├── anti_zigzag.py       the loss (zigzag_loss) and one training step (zigzag_step)
-    ├── train_anti_zigzag.py fine-tuning with the loss, then test-set evaluation (seed and λ set at the top of the file)
-    └── metrics.py           accuracy (official, unchanged) and stability metrics
+│   └── data/                datasets: NOT stored here, copied from the official repository (see How to run)
+├── anti_zigzag/             OURS: the proposed method
+│   ├── anti_zigzag.py       the loss (zigzag_loss) and one training step (zigzag_step)
+│   ├── train_anti_zigzag.py fine-tuning with the loss, then test-set evaluation (seed and λ set at the top of the file)
+│   └── metrics.py           accuracy (official, unchanged) and stability metrics
+├── gba/                     OURS: LargeST GBA (2352 sensors)
+│   ├── prepare_gba.py       builds data/GBA2021 (data.npz, index.npz) from the LargeST files
+│   ├── gba_patch.py         GBA data loading, training (train_baseline), masked loss and metrics
+│   └── preflight.py         checks that a machine is ready to train on GBA
+├── staeformer_edits.patch   our edits to the official STAEformer code, as a diff against commit fc49d39
 AntiZigzag_STAEformer_kaggle.ipynb   runs anti_zigzag/ on a Kaggle GPU
 ```
 
-`STAEformer/` is not stored in this repository: it is the official repository, cloned unchanged at commit fc49d39
-(it includes the PEMS08 data). Our code imports the official model, data pipeline, scaler, loss and config; it does
-not modify them.
+`STAEformer/` is the official repository at commit fc49d39 with three edits by us (listed below and shown in full
+in `staeformer_edits.patch`); its datasets are not stored here.
 
 ## Method (`anti_zigzag/anti_zigzag.py`)
 
@@ -61,13 +65,26 @@ checkpoints as an input dataset (`kaggle_input_baselines.zip`: the three trained
 with their training logs; not stored in this repository), set `REPO_URL`, `SEEDS` and `LAMBDAS` in the first code cell and run all cells. It clones
 this repository and the official STAEformer code, runs every (seed, λ) pair and saves only the results.
 
-**Local setup.** Clone this repository, then the official code into `STAEformer/`:
+**Local setup.** Clone this repository (it includes the STAEformer code with our edits), then copy the
+datasets you need from the official repository into `STAEformer/data/`:
 ```
 git clone <this repository URL> AntiZigzag-STAEformer
 cd AntiZigzag-STAEformer
-git clone https://github.com/XDZhelheim/STAEformer.git STAEformer
-git -C STAEformer checkout fc49d39
+git clone https://github.com/XDZhelheim/STAEformer.git /tmp/STAEformer-official
+cp -r /tmp/STAEformer-official/data/PEMS08 STAEformer/data/          # PEMS08; other datasets the same way
 ```
+For GBA, copy the prepared `data/GBA2021/` folder (or build it with `python gba/prepare_gba.py`).
+
+Our edits to the official STAEformer code (`staeformer_edits.patch` shows them as a diff against commit fc49d39)
+are in three files:
+- `model/STAEformer.py`: attention computed with PyTorch's `scaled_dot_product_attention` instead of full score
+  matrices: the same maths (equal to the original up to float rounding, ~1e-7), needed to fit GBA's 2352 sensors
+  in GPU memory; the original code is kept there as a comment. Needs torch >= 2.1.
+- `model/STAEformer.yaml`: a `seed: 42` key in every dataset block, and a `GBA2021` block (LargeST GBA, 2352 sensors).
+- `model/train.py`: the fixed seed from the yaml replaces the official random seed, and GBA2021 uses the masked
+  MAE loss (as the official code does for METR-LA / PEMS-BAY: missing readings, stored as 0, are skipped).
+
+The PEMS08 results below were produced with the unmodified official code (before this patch).
 
 Install: `pip install -r requirements.txt`. A GPU is recommended: one fine-tuning run takes about 1–1.5 h on a
 T4 GPU and much longer on CPU.
@@ -76,9 +93,9 @@ T4 GPU and much longer on CPU.
 ```
 python train.py -d pems08 -g 0
 ```
-It saves the best weights to `STAEformer/saved_models/STAEformer-PEMS08-<time>.pt`. Note: the official script
-draws a random seed; our baselines used the same recipe with fixed seeds 42, 7 and 123. Trained baseline
-checkpoints will be provided separately.
+It saves the best weights to `STAEformer/saved_models/STAEformer-PEMS08-<time>.pt`. The seed is the `seed` of the
+dataset's block in `STAEformer/model/STAEformer.yaml` (42; the official script drew a random one); our baselines
+used seeds 42, 7 and 123. Trained baseline checkpoints will be provided separately.
 
 **2. Anti-zigzag fine-tuning.** Open `anti_zigzag/train_anti_zigzag.py` and edit the configuration block at the top:
 ```python
