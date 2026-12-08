@@ -1,6 +1,7 @@
-torch>=1.11
+torch>=2.1        # STAEformer.py: scaled_dot_product_attention(scale=...) needs 2.1+; use a CUDA build for a GPU
 numpy
 pandas
 pyyaml
 torchinfo
 matplotlib
+h5py              # gba/prepare_gba.py: reads the LargeST .h5 files
