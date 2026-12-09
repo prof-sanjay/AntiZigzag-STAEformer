@@ -71,7 +71,9 @@ IN_STEPS = OUT_STEPS = 12
 
 # ------------------------------------------------------------------ 1. GBA settings
 # Model: identical to STAEformer's PEMS08 block except num_nodes.
-# Training: PEMS08 recipe except batch_size (8) and milestones ([4, 8, 11]), shortened for GBA's cost.
+# Training: PEMS08 recipe (batch 16; on Kaggle T4 x2 8 per GPU) except milestones: [4, 8, 11] is the official
+# PEMS08 schedule [25, 45, 65] kept in parameter updates (669 updates/epoch on PEMS08, 3,942 on GBA at batch 16
+# -> LR drops after 16,725 / 30,105 / 43,485 updates = GBA epochs 4.2 / 7.6 / 11.0). Not tuned.
 # KEEP IN STEP with the GBA2021 block of STAEformer/model/STAEformer.yaml: that block is used when present
 # (local runs); on Kaggle the official repository is cloned without it, so this dict is used instead.
 GBA_CFG = {
@@ -79,7 +81,7 @@ GBA_CFG = {
     "train_size": 0.6, "val_size": 0.2,
     "time_of_day": True, "day_of_week": True,
     "lr": 0.001, "weight_decay": 0.0015, "milestones": [4, 8, 11], "lr_decay_rate": 0.1,
-    "batch_size": 8, "seed": 42, "max_epochs": 300, "early_stop": 30, "use_cl": False, "cl_step_size": 2500,
+    "batch_size": 16, "seed": 42, "max_epochs": 300, "early_stop": 30, "use_cl": False, "cl_step_size": 2500,
     "model_args": {
         "num_nodes": 2352, "in_steps": IN_STEPS, "out_steps": OUT_STEPS, "steps_per_day": STEPS_PER_DAY,
         "input_dim": 3, "output_dim": 1, "input_embedding_dim": 24, "tod_embedding_dim": 24,
@@ -112,7 +114,7 @@ def setup(data_dir, stae_repo=os.path.join(_REPO, "STAEformer"), name=None, chec
           az_dir=os.path.join(_REPO, "anti_zigzag")):
     """Point at the STAEformer folder (lib/, model/; its STAEformer.py with memory-efficient attention), the
     prepared GBA folder and the anti-zigzag release folder (anti_zigzag.py, metrics.py, train_anti_zigzag.py).
-    checkpoint=True: activation checkpointing (section 6), only if batch 8 does not fit in GPU memory."""
+    checkpoint=True: activation checkpointing (section 6), only if the batch does not fit in GPU memory (e.g. batch 16 on one T4)."""
     if os.path.abspath(az_dir) not in sys.path:
         sys.path.insert(0, os.path.abspath(az_dir))
     _S.repo = os.path.abspath(stae_repo)

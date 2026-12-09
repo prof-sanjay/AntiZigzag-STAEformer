@@ -236,7 +236,10 @@ PEMS03:
 # Added for this project (not in the official STAEformer repository): LargeST GBA 2021, 5-min, 2352 sensors.
 # Same as PEMS08 except num_nodes (the settings STGformer's code also uses for GBA).
 # Loss: masked MAE (zero targets skipped), set by gba/gba_patch.py, as for METRLA / PEMSBAY.
-# batch_size / max_epochs / early_stop / milestones: to be fixed after the Kaggle benchmark, before any run.
+# batch_size 16 (on Kaggle T4 x2: 8 per GPU, one loss over all 16), as PEMS08.
+# milestones [4, 8, 11]: the official PEMS08 schedule [25, 45, 65] kept in parameter updates, not epochs
+# (PEMS08: 669 updates/epoch -> LR drops after 16,725 / 30,105 / 43,485 updates; GBA at batch 16: 3,942
+# updates/epoch -> epochs 4.2 / 7.6 / 11.0). Not tuned.
 GBA2021:
   num_nodes: 2352
   in_steps: 12
@@ -252,7 +255,7 @@ GBA2021:
   weight_decay: 0.0015
   milestones: [4, 8, 11]
   lr_decay_rate: 0.1
-  batch_size: 8
+  batch_size: 16
   seed: 42
   max_epochs: 300
   early_stop: 30

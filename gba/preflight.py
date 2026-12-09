@@ -12,7 +12,7 @@ Checks, in order (each prints OK / FAIL):
   4. correctness   STAEformer.py attention is the memory-efficient one and equals the official full-score formula
                    on the GPU; masked metrics == official; checkpointing == plain
   5. data          loads the GBA data, checks shapes, times the load, reports process memory
-  6. training      times real training steps at the configured batch size (8) and reports peak GPU memory,
+  6. training      times real training steps at the configured batch size (16) and reports peak GPU memory,
                    then estimates hours per epoch and for the whole run
 """
 import argparse
