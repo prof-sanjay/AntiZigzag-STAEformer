@@ -39,8 +39,9 @@ attention and the yaml seed / GBA2021 block are missing, and check_attention() f
                                                # defaults: <repo>/STAEformer and <repo>/anti_zigzag
 
     # (a) baseline STAEformer on GBA, official recipe, masked loss  ->  <out_dir>/<run>/best_state.pt
-    #     Resumable: call again with the same out_dir and seed in a new session to continue from the last
-    #     finished epoch. time_limit_h stops cleanly (returns None) before the session would run out.
+    #     Resumable and crash-safe: last_state.pt (everything, saved every epoch and every 20 min inside an
+    #     epoch) + last_state.pt.prev. Call again with the same out_dir and seed in a new session to continue
+    #     exactly where it stopped. time_limit_h stops cleanly (returns None) before the session would run out.
     res = gp.train_baseline(out_dir="/kaggle/working/runs", time_limit_h=11)   # seed from the yaml (42)
 
     # (b) anti-zigzag fine-tuning from that checkpoint, the unchanged release script.
@@ -57,6 +58,7 @@ attention and the yaml seed / GBA2021 block are missing, and check_attention() f
 import copy
 import json
 import os
+import random
 import sys
 import time
 import types
@@ -403,7 +405,7 @@ def evaluate(model, X, Y, scaler, dev, chunk=128):
 def _rng_state():
     return {"cpu": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-            "numpy": np.random.get_state()}
+            "numpy": np.random.get_state(), "python": random.getstate()}
 
 
 def _set_rng_state(s):
@@ -411,22 +413,86 @@ def _set_rng_state(s):
     if s["cuda"] is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(s["cuda"])
     np.random.set_state(s["numpy"])
+    if "python" in s:
+        random.setstate(s["python"])
+
+
+def _parallel(model, multi_gpu):
+    """multi_gpu and more than one GPU: torch.nn.DataParallel, which splits each batch over the GPUs (batch 16 on
+    2 GPUs = 8 per GPU) and gathers the forecasts on GPU 0, so the loss is computed over the whole batch exactly as
+    on one GPU. The returned wrapper is used for the forward pass only; weights, optimiser and checkpoints use the
+    plain model (state dict keys unchanged, so best_state.pt and resume work with 1 or 2 GPUs)."""
+    n = torch.cuda.device_count()
+    if multi_gpu and n > 1:
+        print(f"[gba_patch] DataParallel over {n} GPUs", flush=True)
+        return torch.nn.DataParallel(model)
+    return model
+
+
+def _cpu(sd):
+    """Detached CPU copy of a state dict (a snapshot that later training steps cannot change)."""
+    return {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}
+
+
+def _atomic_save(obj, path, keep_prev=False):
+    """Crash-safe save. The new file is written to path.tmp and flushed to disk (fsync) first; only then is it
+    renamed over path (os.replace is atomic), so path is either the old complete file or the new complete file,
+    never half-written. keep_prev: the old file is first moved to path.prev, so there is always one more
+    complete copy to fall back on (see _load_last)."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        torch.save(obj, fh)
+        fh.flush(); os.fsync(fh.fileno())
+    if keep_prev and os.path.exists(path):
+        os.replace(path, path + ".prev")
+    os.replace(tmp, path)
+
+
+def _load_last(last_path, dev, say):
+    """Newest readable training checkpoint: last_state.pt, else last_state.pt.prev (one save older). Returns
+    (checkpoint, file) or (None, None) when there is none. An unreadable file is reported and skipped."""
+    for p in (last_path, last_path + ".prev"):
+        if not os.path.exists(p):
+            continue
+        try:
+            ck = torch.load(p, map_location="cpu", weights_only=False)
+            if ck.get("format") != 2:
+                raise ValueError("not a format-2 training checkpoint")
+            return ck, p
+        except Exception as e:                       # damaged or old-format file: try the older copy
+            say(f"WARNING: cannot use {p} ({type(e).__name__}: {e}); trying the previous copy")
+    return None, None
 
 
 def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_stop=None, log_every=500,
-                   time_limit_h=None, resume=True):
+                   time_limit_h=None, resume=True, save_every_min=20, multi_gpu=False):
     """Train STAEformer from scratch on GBA with the official recipe (Adam, MultiStepLR, early stopping on
     validation loss, best state kept) and the masked MAE loss. Writes out_dir/<name>-baseline-seed<seed>/.
 
     seed: by default the "seed" of the dataset's block in STAEformer.yaml (as train.py); pass seed=7 etc. to
     override it for another run (the seed actually used is stored in the run's config and result.json).
 
-    Resumable across sessions (e.g. Kaggle's 12 h limit): after every epoch the full training state (model,
-    optimiser, scheduler, early-stopping counters, history, random generators) is written to last_state.pt,
-    and best_state.pt holds the best epoch so far. Calling again with the same out_dir and seed continues
-    after the last finished epoch (resume=False starts over). time_limit_h: stop before starting an epoch that
-    would not finish inside this many hours of this call (estimated from the slowest epoch so far); returns
-    None in that case. When training ends, result.json is written and the result dict is returned."""
+    Resumable across sessions (e.g. Kaggle's 12 h limit) and safe against crashes:
+      last_state.pt   EVERYTHING needed to continue exactly where training stopped: model, Adam, MultiStepLR,
+                      early-stopping counters, best weights so far, history, the epoch's shuffled order and
+                      position inside it, and all random generators (torch CPU / CUDA, numpy, python, the
+                      shuffle generator). Written at the end of every epoch AND every save_every_min minutes
+                      inside an epoch, so a crash loses at most save_every_min minutes of training.
+      last_state.pt.prev   the save before that one: if last_state.pt is ever unreadable, resume uses this.
+      best_state.pt   best weights so far (for the anti-zigzag script); always rewritten from last_state.pt,
+                      so the two never disagree.
+      progress.json   human-readable status (epoch, step, best epoch, hours used).
+    Every file is written crash-safely (temporary file, fsync, atomic rename): a crash or a killed session at any
+    moment leaves the previous complete checkpoint intact.
+
+    Calling again with the same out_dir and seed continues from last_state.pt (resume=False starts over).
+    time_limit_h: stop cleanly (save, return None) before this many hours of this call are used, leaving room
+    for the validation pass of the current epoch; the final val/test evaluation is only started if it also fits,
+    otherwise the next call does it. When training and evaluation are done, result.json is written and the
+    result dict is returned (a later call just returns it).
+
+    multi_gpu: split each batch over all GPUs (DataParallel, see _parallel); same maths as one GPU with the same
+    batch size. It may differ between sessions of one run (the checkpoint holds the plain model)."""
     from lib.utils import seed_everything
     from model.STAEformer import STAEformer
     T_START = time.time()
@@ -443,95 +509,168 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
     run = f"{_S.name}-baseline-seed{seed}"
     od = os.path.abspath(os.path.join(out_dir, run)); os.makedirs(od, exist_ok=True)
     last_path, best_path = os.path.join(od, "last_state.pt"), os.path.join(od, "best_state.pt")
+    res_path = os.path.join(od, "result.json")
     logf = open(os.path.join(od, "train.log"), "a")
     def say(msg):
         print(msg, flush=True); logf.write(msg + "\n"); logf.flush()
+
+    if resume and os.path.exists(res_path):
+        say(f"{run} already finished: {res_path}")
+        logf.close()
+        return json.load(open(res_path))
 
     seed_everything(seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     d = load_data(); scaler = d["scaler"]
     model = STAEformer(**cfg["model_args"]).to(dev)
+    net = _parallel(model, multi_gpu)                 # forward pass only (1 GPU: the model itself)
     crit = criterion()
     opt = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0),
                            eps=cfg.get("eps", 1e-8))
     sch = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=cfg["milestones"], gamma=cfg.get("lr_decay_rate", 0.1))
     bs, clip = cfg["batch_size"], cfg.get("clip_grad")
     Xtr, Ytr, Xva, Yva = d["X_train"], d["Y_train"], d["X_val"], d["Y_val"]
+    n_tr_b, n_va_b = (len(Xtr) + bs - 1) // bs, (len(Xva) + bs - 1) // bs
     gen = torch.Generator().manual_seed(seed)
 
-    best, wait, best_ep, hist, start_ep, done = np.inf, 0, 0, [], 0, False
-    if resume and os.path.exists(last_path):
-        ck = torch.load(last_path, map_location=dev, weights_only=False)
+    # S: the training state besides model / optimiser / scheduler / generators
+    S = {"best": float("inf"), "wait": 0, "best_ep": 0, "best_model": None, "hist": [], "done": False,
+         "ep": 0, "perm": None, "b": 0, "losses": [], "ep_sec": 0.0, "sessions": 0, "hours": 0.0}
+    ck, ck_file = (_load_last(last_path, dev, say) if resume else (None, None))
+    if ck is not None:
         if ck["cfg"] != cfg or ck["max_epochs"] != max_epochs or ck["early_stop"] != early_stop:
-            raise ValueError(f"{last_path} was made with other hyperparameters; use another out_dir or resume=False")
+            raise ValueError(f"{ck_file} was made with other hyperparameters; use another out_dir or resume=False")
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"])
         gen.set_state(ck["gen"]); _set_rng_state(ck["rng"])
-        best, wait, best_ep, hist, done = ck["best"], ck["wait"], ck["best_ep"], ck["hist"], ck["done"]
-        start_ep = len(hist)
-        say(f"resumed from {last_path}: {start_ep} epochs done, best epoch {best_ep} (val {best:.5f}), wait {wait}")
+        S.update(ck["S"])
+        if S["best_model"] is not None:              # best_state.pt always matches the checkpoint
+            _atomic_save(S["best_model"], best_path)
+        where = (f"inside epoch {S['ep'] + 1} at step {S['b'] // bs}/{n_tr_b}" if S["perm"] is not None
+                 else f"after epoch {S['ep']}")
+        say(f"resumed from {os.path.basename(ck_file)} (session {S['sessions'] + 1}, {S['hours']:.2f} h trained "
+            f"before): {where}; best epoch {S['best_ep']} (val {S['best']:.5f}), wait {S['wait']}"
+            + ("; training finished, evaluation pending" if S["done"] else ""))
+        del ck
     else:
+        if os.path.exists(last_path) or os.path.exists(last_path + ".prev"):
+            say("starting over (resume=False or no readable checkpoint)")
         say(f"hyperparameters from {src}")
         say(f"run {run} | device {dev} | params {sum(p.numel() for p in model.parameters()):,} | "
-            f"batch {bs} | max_epochs {max_epochs} | early_stop {early_stop}")
+            f"batch {bs} on {torch.cuda.device_count() if net is not model else 1} GPU(s) | max_epochs {max_epochs} | early_stop {early_stop} | {n_tr_b} steps/epoch")
+    S["sessions"] += 1
+    h_before = S["hours"]
 
-    for ep in range(start_ep, max_epochs):
-        if done:
-            break
-        if time_limit_h is not None and hist:
-            need = max(h["sec"] for h in hist) * 1.1
-            if time.time() - T_START + need > time_limit_h * 3600:
-                say(f"time limit: {(time.time() - T_START) / 3600:.2f} h used, next epoch needs ~{need / 3600:.2f} h; "
-                    f"stopping after epoch {ep}. Call again with the same out_dir and seed to resume.")
-                logf.close()
-                return None
-        t0 = time.time(); model.train(); losses = []
-        perm = torch.randperm(len(Xtr), generator=gen)
-        for b in range(0, len(perm), bs):
-            i = perm[b:b + bs]
-            out = scaler.inverse_transform(model(Xtr[i].to(dev)))
+    def used():
+        return time.time() - T_START
+
+    def save(where):
+        S["hours"] = h_before + used() / 3600
+        _atomic_save({"format": 2, "model": model.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(),
+                      "gen": gen.get_state(), "rng": _rng_state(), "S": S, "cfg": cfg,
+                      "max_epochs": max_epochs, "early_stop": early_stop}, last_path, keep_prev=True)
+        prog = {"run": run, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "where": where,
+                "epochs_done": len(S["hist"]), "step_in_epoch": (S["b"] // bs) if S["perm"] is not None else 0,
+                "steps_per_epoch": n_tr_b, "best_epoch": S["best_ep"], "best_val_loss": S["best"],
+                "wait": S["wait"], "training_done": S["done"], "sessions": S["sessions"],
+                "hours_trained": round(S["hours"], 3),
+                "last_epochs": S["hist"][-5:]}
+        with open(os.path.join(od, "progress.json.tmp"), "w") as fh:
+            json.dump(prog, fh, indent=1); fh.flush(); os.fsync(fh.fileno())
+        os.replace(os.path.join(od, "progress.json.tmp"), os.path.join(od, "progress.json"))
+
+    def stop(why):
+        save(why)
+        say(f"time limit: {used() / 3600:.2f} h used of {time_limit_h} h; {why}. Saved to last_state.pt. "
+            f"Call again with the same out_dir and seed to resume.")
+        logf.close()
+
+    # time estimates: validation pass (forward only) and one training step; refined as training runs
+    val_sec = max([h.get("val_sec", 0) for h in S["hist"]] + [0])
+    step_sec = None
+
+    while not S["done"] and S["ep"] < max_epochs:
+        ep = S["ep"]
+        if S["perm"] is None:                         # start a new epoch
+            S["perm"], S["b"], S["losses"], S["ep_sec"] = torch.randperm(len(Xtr), generator=gen), 0, [], 0.0
+        perm = S["perm"]
+        model.train()
+        t0, t_seg, last_save = time.time(), time.time(), time.time()
+        n0 = S["b"]
+        while S["b"] < len(perm):
+            # stop before the session runs out, keeping room for this epoch's validation pass
+            if time_limit_h is not None and S["b"] > n0:
+                step_sec = (time.time() - t_seg) / ((S["b"] - n0) // bs)
+                need_val = val_sec or step_sec * n_va_b       # forward-only pass, first estimate generous
+                if used() + 1.2 * need_val + 300 > time_limit_h * 3600:
+                    S["ep_sec"] += time.time() - t0
+                    stop(f"stopped inside epoch {ep + 1} at step {S['b'] // bs}/{n_tr_b}")
+                    return None
+            i = perm[S["b"]:S["b"] + bs]
+            out = scaler.inverse_transform(net(Xtr[i].to(dev)))
             loss = crit(out, Ytr[i].to(dev).unsqueeze(-1))
             opt.zero_grad(); loss.backward()
             if clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
-            opt.step(); losses.append(loss.item())
-            if log_every and (b // bs + 1) % log_every == 0:
-                print(f"  epoch {ep + 1} step {b // bs + 1}/{(len(perm) + bs - 1) // bs} loss {np.mean(losses[-log_every:]):.4f} "
-                      f"({time.time() - t0:.0f}s)", flush=True)
+            opt.step(); S["losses"].append(loss.item())
+            S["b"] += bs
+            k = S["b"] // bs
+            if log_every and k % log_every == 0:
+                print(f"  epoch {ep + 1} step {k}/{n_tr_b} loss {np.mean(S['losses'][-log_every:]):.4f} "
+                      f"({S['ep_sec'] + time.time() - t0:.0f}s)", flush=True)
+            if save_every_min and time.time() - last_save > save_every_min * 60 and S["b"] < len(perm):
+                S["ep_sec"] += time.time() - t0; t0 = time.time()
+                save(f"inside epoch {ep + 1} at step {k}/{n_tr_b}")
+                last_save = time.time()
         sch.step()
         # validation loss as the official eval_model: mean of per-batch criterion values
+        tv = time.time()
         model.eval(); vl = []
         with torch.no_grad():
             for b in range(0, len(Xva), bs):
-                out = scaler.inverse_transform(model(Xva[b:b + bs].to(dev)))
+                out = scaler.inverse_transform(net(Xva[b:b + bs].to(dev)))
                 vl.append(crit(out, Yva[b:b + bs].to(dev).unsqueeze(-1)).item())
-        tl, vl = float(np.mean(losses)), float(np.mean(vl))
-        hist.append({"epoch": ep + 1, "train_loss": tl, "val_loss": vl, "sec": time.time() - t0})
-        say(f"epoch {ep + 1} train {tl:.5f} val {vl:.5f} lr {opt.param_groups[0]['lr']:.0e} ({time.time() - t0:.0f}s)")
-        if vl < best:
-            best, wait, best_ep = vl, 0, ep + 1
-            torch.save(model.state_dict(), best_path + ".tmp"); os.replace(best_path + ".tmp", best_path)
+        val_sec = max(val_sec, time.time() - tv)
+        tl, vl = float(np.mean(S["losses"])), float(np.mean(vl))
+        sec = S["ep_sec"] + time.time() - t0
+        S["hist"].append({"epoch": ep + 1, "train_loss": tl, "val_loss": vl, "sec": sec, "val_sec": time.time() - tv})
+        say(f"epoch {ep + 1} train {tl:.5f} val {vl:.5f} lr {opt.param_groups[0]['lr']:.0e} ({sec:.0f}s)")
+        if vl < S["best"]:
+            S["best"], S["wait"], S["best_ep"], S["best_model"] = vl, 0, ep + 1, _cpu(model.state_dict())
         else:
-            wait += 1
-            done = wait >= early_stop
-        ck = {"model": model.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "gen": gen.get_state(),
-              "rng": _rng_state(), "best": best, "wait": wait, "best_ep": best_ep, "hist": hist, "done": done,
-              "cfg": cfg, "max_epochs": max_epochs, "early_stop": early_stop}
-        torch.save(ck, last_path + ".tmp"); os.replace(last_path + ".tmp", last_path)     # atomic: never half-written
+            S["wait"] += 1
+            S["done"] = S["wait"] >= early_stop
+        S["ep"], S["perm"], S["b"], S["losses"], S["ep_sec"] = ep + 1, None, 0, [], 0.0
+        save(f"after epoch {ep + 1}")                  # checkpoint first: it holds the best weights too
+        if S["best_ep"] == ep + 1:
+            _atomic_save(S["best_model"], best_path)
 
-    say(f"training finished after {len(hist)} epochs ({'early stop' if done else 'max_epochs'})")
-    model.load_state_dict(torch.load(best_path, map_location=dev, weights_only=True))
-    res = {"run": run, "dataset": _S.name, "seed": seed, "best_epoch": best_ep, "epochs_run": len(hist),
+    if not S["done"]:
+        S["done"] = True
+        save("training finished (max_epochs)")
+    say(f"training finished after {len(S['hist'])} epochs "
+        f"({'early stop' if S['wait'] >= early_stop else 'max_epochs'}), {S['hours']:.2f} h in {S['sessions']} session(s)")
+
+    # final evaluation (val + test, masked metrics); only if it fits in this session
+    if time_limit_h is not None and used() + 3 * (val_sec or 600) + 600 > time_limit_h * 3600:
+        stop("training done, final evaluation left for the next call")
+        return None
+    model.load_state_dict(S["best_model"])
+    res = {"run": run, "dataset": _S.name, "seed": seed, "best_epoch": S["best_ep"], "epochs_run": len(S["hist"]),
+           "sessions": S["sessions"], "hours": h_before + used() / 3600,
            "val": evaluate(model, Xva, Yva, scaler, dev),
            "test": evaluate(model, d["X_test"], d["Y_test"], scaler, dev),
-           "history": hist}
-    json.dump(res, open(os.path.join(od, "result.json"), "w"), indent=1)
+           "history": S["hist"]}
+    with open(res_path + ".tmp", "w") as fh:
+        json.dump(res, fh, indent=1); fh.flush(); os.fsync(fh.fileno())
+    os.replace(res_path + ".tmp", res_path)
     v, t = res["val"], res["test"]
-    say(f"best epoch {best_ep} | VAL MAE {v['MAE']:.4f} | TEST MAE {t['MAE']:.4f} RMSE {t['RMSE']:.4f} "
+    say(f"best epoch {S['best_ep']} | VAL MAE {v['MAE']:.4f} | TEST MAE {t['MAE']:.4f} RMSE {t['RMSE']:.4f} "
         f"MAPE {t['MAPE']:.4f} zigzag {t['zigzag']:.4f} FFI_n12 {t['FFI_n12']:.4f} revision {t['revision']:.4f}")
+    logf.close()
     return res
 
 
-def benchmark(steps=20, batch_size=None, antizigzag=True):
+def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False):
     """Time training steps on GBA: plain step (baseline) and, if antizigzag, the 3-pass anti-zigzag step.
     Prints seconds/step, estimated hours/epoch and peak GPU memory."""
     from model.STAEformer import STAEformer
@@ -540,6 +679,7 @@ def benchmark(steps=20, batch_size=None, antizigzag=True):
     cfg, src = get_cfg()
     bs = batch_size or cfg["batch_size"]
     model = STAEformer(**cfg["model_args"]).to(dev)
+    net = _parallel(model, multi_gpu)
     print(f"[benchmark] hyperparameters from {src}", flush=True)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
     crit = criterion()
@@ -547,15 +687,16 @@ def benchmark(steps=20, batch_size=None, antizigzag=True):
 
     def run(kind):
         if dev.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize()
+            for g in range(torch.cuda.device_count()):
+                torch.cuda.reset_peak_memory_stats(g); torch.cuda.synchronize(g)
         ts = []
         for s in range(steps + 2):                          # first 2 steps = warm-up, not timed
             t0 = time.time()
             i = torch.randint(2, len(Xtr), (bs,))
             if kind == "baseline":
-                loss = crit(scaler.inverse_transform(model(Xtr[i].to(dev))), Ytr[i].to(dev).unsqueeze(-1))
+                loss = crit(scaler.inverse_transform(net(Xtr[i].to(dev))), Ytr[i].to(dev).unsqueeze(-1))
             else:
-                P = [scaler.inverse_transform(model(Xtr[i - k].to(dev)))[..., 0] for k in (2, 1, 0)]
+                P = [scaler.inverse_transform(net(Xtr[i - k].to(dev)))[..., 0] for k in (2, 1, 0)]
                 Y = [Ytr[i - k].to(dev) for k in (2, 1, 0)]
                 err = sum(crit(p, y) for p, y in zip(P, Y)) / 3
                 d1, d2 = P[1][:, 1:-1] - P[0][:, 2:], P[2][:, :-2] - P[1][:, 1:-1]
@@ -566,7 +707,8 @@ def benchmark(steps=20, batch_size=None, antizigzag=True):
             if s >= 2:
                 ts.append(time.time() - t0)
         sec = float(np.mean(ts))
-        mem = torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else float("nan")
+        mem = (max(torch.cuda.max_memory_allocated(g) for g in range(torch.cuda.device_count())) / 1e9
+               if dev.type == "cuda" else float("nan"))          # the fullest GPU
         print(f"[benchmark] {kind:10s} batch {bs}: {sec:.3f} s/step -> {sec * n_ep / 3600:.2f} h/epoch "
               f"({n_ep} steps), peak GPU memory {mem:.1f} GB", flush=True)
         return {"kind": kind, "batch": bs, "sec_per_step": sec, "hours_per_epoch": sec * n_ep / 3600, "peak_gb": mem}

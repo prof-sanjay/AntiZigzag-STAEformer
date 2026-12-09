@@ -23,6 +23,7 @@ AntiZigzag-STAEformer/
 │   └── preflight.py         checks that a machine is ready to train on GBA
 ├── staeformer_edits.patch   our edits to the official STAEformer code, as a diff against commit fc49d39
 AntiZigzag_STAEformer_kaggle.ipynb   runs anti_zigzag/ on a Kaggle GPU
+GBA_STAEformer_kaggle.ipynb          trains the STAEformer baseline on GBA on Kaggle, resumable across 12 h sessions
 ```
 
 `STAEformer/` is the official repository at commit fc49d39 with three edits by us (listed below and shown in full
