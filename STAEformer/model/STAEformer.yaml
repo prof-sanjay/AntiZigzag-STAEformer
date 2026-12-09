@@ -240,6 +240,9 @@ PEMS03:
 # milestones [4, 8, 11]: the official PEMS08 schedule [25, 45, 65] kept in parameter updates, not epochs
 # (PEMS08: 669 updates/epoch -> LR drops after 16,725 / 30,105 / 43,485 updates; GBA at batch 16: 3,942
 # updates/epoch -> epochs 4.2 / 7.6 / 11.0). Not tuned.
+# max_epochs 50: the official PEMS08 300 epochs in updates (200,700 / 3,942 = 50.9).
+# early_stop 10: more patient than the official PEMS08 30 epochs in updates (20,070 / 3,942 = 5.1),
+# so the baseline is not stopped early.
 GBA2021:
   num_nodes: 2352
   in_steps: 12
@@ -257,8 +260,8 @@ GBA2021:
   lr_decay_rate: 0.1
   batch_size: 16
   seed: 42
-  max_epochs: 300
-  early_stop: 30
+  max_epochs: 50
+  early_stop: 10
   use_cl: False
   cl_step_size: 2500
 

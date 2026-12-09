@@ -74,6 +74,8 @@ IN_STEPS = OUT_STEPS = 12
 # Training: PEMS08 recipe (batch 16; on Kaggle T4 x2 8 per GPU) except milestones: [4, 8, 11] is the official
 # PEMS08 schedule [25, 45, 65] kept in parameter updates (669 updates/epoch on PEMS08, 3,942 on GBA at batch 16
 # -> LR drops after 16,725 / 30,105 / 43,485 updates = GBA epochs 4.2 / 7.6 / 11.0). Not tuned.
+# max_epochs 50 ~ the official 300 PEMS08 epochs in updates (200,700 / 3,942 = 50.9); early_stop 10 is more
+# patient than the official 30 PEMS08 epochs in updates (20,070 / 3,942 = 5.1), so the baseline is not cut short.
 # KEEP IN STEP with the GBA2021 block of STAEformer/model/STAEformer.yaml: that block is used when present
 # (local runs); on Kaggle the official repository is cloned without it, so this dict is used instead.
 GBA_CFG = {
@@ -81,7 +83,7 @@ GBA_CFG = {
     "train_size": 0.6, "val_size": 0.2,
     "time_of_day": True, "day_of_week": True,
     "lr": 0.001, "weight_decay": 0.0015, "milestones": [4, 8, 11], "lr_decay_rate": 0.1,
-    "batch_size": 16, "seed": 42, "max_epochs": 300, "early_stop": 30, "use_cl": False, "cl_step_size": 2500,
+    "batch_size": 16, "seed": 42, "max_epochs": 50, "early_stop": 10, "use_cl": False, "cl_step_size": 2500,
     "model_args": {
         "num_nodes": 2352, "in_steps": IN_STEPS, "out_steps": OUT_STEPS, "steps_per_day": STEPS_PER_DAY,
         "input_dim": 3, "output_dim": 1, "input_embedding_dim": 24, "tod_embedding_dim": 24,
