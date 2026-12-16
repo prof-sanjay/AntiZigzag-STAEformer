@@ -25,6 +25,9 @@ else is applied at run time, from outside:
                        one extra forward pass, typically ~30% slower). Same maths and same dropout masks (the random state is
                        restored for the recomputation), so the training recipe is unchanged; checked by
                        check_checkpointing().
+  7. Mixed precision   optional (train_baseline(amp=True)), off by default: the six attention blocks train in
+                       float16, everything else stays float32. Faster on GPUs; results are no longer
+                       bit-identical to float32, so use one setting for a whole run. See set_amp().
   Evaluation           predictions are written into one preallocated array and the truths are cut per sensor
                        block from the series, so the final val/test evaluation needs ~2.4 GB of RAM per split
                        on top of the data instead of ~7 GB.
@@ -372,6 +375,68 @@ def check_checkpointing(n=40, dev="cpu", seed=0):
     return diff
 
 
+# ------------------------------------------------------------------ 7. mixed precision (optional)
+def _amp_forward(self, x, dim=-2):
+    cls = type(self)
+    if cls._amp_on and self.training:
+        with torch.autocast(x.device.type, dtype=torch.float16):      # inside forward: also active in DataParallel
+            return cls._fp32_forward(self, x, dim)
+    return cls._fp32_forward(self, x, dim)
+
+
+def set_amp(on):
+    """Float16 mixed precision for TRAINING, inside the six SelfAttentionLayer blocks only:
+      float16   Q/K/V/output projections, attention scores, feed-forward layers (>99% of the operations)
+      float32   LayerNorm (autocast keeps it), weights, gradients, Adam; and, because they are outside the blocks,
+                the inputs, input layer, embeddings and their integer lookups, final output layer and loss
+    Validation and test (model.eval()) always run in float32. The training loop must use a GradScaler
+    (train_baseline and benchmark do; train_anti_zigzag.py does not, so do not turn this on for it)."""
+    from model.STAEformer import SelfAttentionLayer
+    if not hasattr(SelfAttentionLayer, "_amp_on"):
+        if not on:
+            return                                        # never switched on: leave the class untouched
+        SelfAttentionLayer._fp32_forward = SelfAttentionLayer.forward
+        SelfAttentionLayer.forward = _amp_forward
+    SelfAttentionLayer._amp_on = bool(on)
+
+
+def check_amp(n=200, dev="cuda", seed=0):
+    """One forward + backward pass in float32 and in mixed precision from the same weights (dropout off).
+    Prints the data type each part really runs in, and returns the relative difference of the gradients."""
+    from model.STAEformer import STAEformer, SelfAttentionLayer
+    args = copy.deepcopy(GBA_CFG["model_args"]); args.update(num_nodes=n, dropout=0.0)
+    torch.manual_seed(seed)
+    model = STAEformer(**args).to(dev).train()
+    x = torch.randn(2, 12, n, 3, device=dev)
+    x[..., 1] = torch.randint(0, 288, (2, 12, n), device=dev) / 288.0
+    x[..., 2] = torch.randint(0, 7, (2, 12, n), device=dev).float()
+    y = torch.randn(2, 12, n, 1, device=dev)
+    blk = model.attn_layers_s[0]
+    parts = {"input layer": model.input_proj, "Q projection": blk.attn.FC_Q, "attention output": blk.attn.out_proj,
+             "feed-forward": blk.feed_forward[0], "LayerNorm": blk.ln1, "output layer": model.output_proj}
+    was, res, seen = getattr(SelfAttentionLayer, "_amp_on", False), [], {}
+    try:
+        for on in (False, True):
+            set_amp(on)
+            gs = torch.amp.GradScaler(torch.device(dev).type, enabled=on, init_scale=1024.0)
+            hooks = [m.register_forward_hook(lambda m, i, o, k=k: seen.__setitem__((on, k), str(o.dtype)[6:]))
+                     for k, m in parts.items()]
+            model.zero_grad()
+            loss = (model(x) - y).abs().mean()
+            gs.scale(loss).backward()
+            for h in hooks:
+                h.remove()
+            res.append((loss.item(), torch.cat([p.grad.flatten() for p in model.parameters()]) / gs.get_scale()))
+    finally:
+        set_amp(was)
+    (l0, g0), (l1, g1) = res
+    diff = ((g1 - g0).norm() / g0.norm()).item()
+    print("[gba_patch] mixed precision runs: " + ", ".join(f"{k} {seen[(True, k)]}" for k in parts), flush=True)
+    print(f"[gba_patch] mixed precision check: loss {l0:.6f} (float32) vs {l1:.6f}, "
+          f"relative gradient difference {diff:.1e}", flush=True)
+    return diff
+
+
 # ------------------------------------------------------------------ hook into train_anti_zigzag.py
 def install(tz):
     """Make the unchanged release script train_anti_zigzag.py run on GBA: config, data, masked loss, masked
@@ -469,7 +534,7 @@ def _load_last(last_path, dev, say):
 
 
 def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_stop=None, log_every=500,
-                   time_limit_h=None, resume=True, save_every_min=20, multi_gpu=False):
+                   time_limit_h=None, resume=True, save_every_min=20, multi_gpu=False, amp=False):
     """Train STAEformer from scratch on GBA with the official recipe (Adam, MultiStepLR, early stopping on
     validation loss, best state kept) and the masked MAE loss. Writes out_dir/<name>-baseline-seed<seed>/.
 
@@ -496,7 +561,10 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
     result dict is returned (a later call just returns it).
 
     multi_gpu: split each batch over all GPUs (DataParallel, see _parallel); same maths as one GPU with the same
-    batch size. It may differ between sessions of one run (the checkpoint holds the plain model)."""
+    batch size. It may differ between sessions of one run (the checkpoint holds the plain model).
+
+    amp: train in float16 mixed precision (see set_amp); validation and test stay float32. The run is named
+    <name>-baseline-seed<seed>-amp16, so it never mixes with a float32 run of the same seed."""
     from lib.utils import seed_everything
     from model.STAEformer import STAEformer
     T_START = time.time()
@@ -510,7 +578,7 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
             raise ValueError(f"no seed: add 'seed' to the {_S.name} block of STAEformer.yaml or pass seed=")
         seed = cfg["seed"]
     cfg["seed"] = seed
-    run = f"{_S.name}-baseline-seed{seed}"
+    run = f"{_S.name}-baseline-seed{seed}" + ("-amp16" if amp else "")
     od = os.path.abspath(os.path.join(out_dir, run)); os.makedirs(od, exist_ok=True)
     last_path, best_path = os.path.join(od, "last_state.pt"), os.path.join(od, "best_state.pt")
     res_path = os.path.join(od, "result.json")
@@ -528,6 +596,8 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
     d = load_data(); scaler = d["scaler"]
     model = STAEformer(**cfg["model_args"]).to(dev)
     net = _parallel(model, multi_gpu)                 # forward pass only (1 GPU: the model itself)
+    set_amp(amp)
+    gs = torch.amp.GradScaler(dev.type, enabled=amp)  # amp=False: does nothing (plain backward and step)
     crit = criterion()
     opt = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg.get("weight_decay", 0),
                            eps=cfg.get("eps", 1e-8))
@@ -539,12 +609,16 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
 
     # S: the training state besides model / optimiser / scheduler / generators
     S = {"best": float("inf"), "wait": 0, "best_ep": 0, "best_model": None, "hist": [], "done": False,
-         "ep": 0, "perm": None, "b": 0, "losses": [], "ep_sec": 0.0, "sessions": 0, "hours": 0.0}
+         "ep": 0, "perm": None, "b": 0, "losses": [], "ep_sec": 0.0, "sessions": 0, "hours": 0.0, "skipped": 0}
     ck, ck_file = (_load_last(last_path, dev, say) if resume else (None, None))
     if ck is not None:
         if ck["cfg"] != cfg or ck["max_epochs"] != max_epochs or ck["early_stop"] != early_stop:
             raise ValueError(f"{ck_file} was made with other hyperparameters; use another out_dir or resume=False")
+        if ck.get("amp", False) != amp:
+            raise ValueError(f"{ck_file} was made with other hyperparameters (amp={ck.get('amp', False)})")
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"])
+        if amp:
+            gs.load_state_dict(ck["gs"])
         gen.set_state(ck["gen"]); _set_rng_state(ck["rng"])
         S.update(ck["S"])
         if S["best_model"] is not None:              # best_state.pt always matches the checkpoint
@@ -560,7 +634,8 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
             say("starting over (resume=False or no readable checkpoint)")
         say(f"hyperparameters from {src}")
         say(f"run {run} | device {dev} | params {sum(p.numel() for p in model.parameters()):,} | "
-            f"batch {bs} on {torch.cuda.device_count() if net is not model else 1} GPU(s) | max_epochs {max_epochs} | early_stop {early_stop} | {n_tr_b} steps/epoch")
+            f"batch {bs} on {torch.cuda.device_count() if net is not model else 1} GPU(s) | max_epochs {max_epochs} | early_stop {early_stop} | {n_tr_b} steps/epoch"
+            + (" | float16 mixed precision" if amp else ""))
     S["sessions"] += 1
     h_before = S["hours"]
 
@@ -571,7 +646,8 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
         S["hours"] = h_before + used() / 3600
         _atomic_save({"format": 2, "model": model.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(),
                       "gen": gen.get_state(), "rng": _rng_state(), "S": S, "cfg": cfg,
-                      "max_epochs": max_epochs, "early_stop": early_stop}, last_path, keep_prev=True)
+                      "max_epochs": max_epochs, "early_stop": early_stop, "amp": amp, "gs": gs.state_dict()},
+                     last_path, keep_prev=True)
         prog = {"run": run, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "where": where,
                 "epochs_done": len(S["hist"]), "step_in_epoch": (S["b"] // bs) if S["perm"] is not None else 0,
                 "steps_per_epoch": n_tr_b, "best_epoch": S["best_ep"], "best_val_loss": S["best"],
@@ -612,10 +688,13 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
             i = perm[S["b"]:S["b"] + bs]
             out = scaler.inverse_transform(net(Xtr[i].to(dev)))
             loss = crit(out, Ytr[i].to(dev).unsqueeze(-1))
-            opt.zero_grad(); loss.backward()
+            opt.zero_grad(); gs.scale(loss).backward()
             if clip:
+                gs.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
-            opt.step(); S["losses"].append(loss.item())
+            scale = gs.get_scale()
+            gs.step(opt); gs.update(); S["losses"].append(loss.item())
+            S["skipped"] += gs.get_scale() < scale    # float16 overflow: GradScaler skipped this update
             S["b"] += bs
             k = S["b"] // bs
             if log_every and k % log_every == 0:
@@ -637,7 +716,8 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
         tl, vl = float(np.mean(S["losses"])), float(np.mean(vl))
         sec = S["ep_sec"] + time.time() - t0
         S["hist"].append({"epoch": ep + 1, "train_loss": tl, "val_loss": vl, "sec": sec, "val_sec": time.time() - tv})
-        say(f"epoch {ep + 1} train {tl:.5f} val {vl:.5f} lr {opt.param_groups[0]['lr']:.0e} ({sec:.0f}s)")
+        say(f"epoch {ep + 1} train {tl:.5f} val {vl:.5f} lr {opt.param_groups[0]['lr']:.0e} ({sec:.0f}s)"
+            + (f" | loss scale {gs.get_scale():.0f}, {S['skipped']} updates skipped so far" if amp else ""))
         if vl < S["best"]:
             S["best"], S["wait"], S["best_ep"], S["best_model"] = vl, 0, ep + 1, _cpu(model.state_dict())
         else:
@@ -660,7 +740,7 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
         return None
     model.load_state_dict(S["best_model"])
     res = {"run": run, "dataset": _S.name, "seed": seed, "best_epoch": S["best_ep"], "epochs_run": len(S["hist"]),
-           "sessions": S["sessions"], "hours": h_before + used() / 3600,
+           "sessions": S["sessions"], "hours": h_before + used() / 3600, "amp": amp, "skipped_updates": S["skipped"],
            "val": evaluate(model, Xva, Yva, scaler, dev),
            "test": evaluate(model, d["X_test"], d["Y_test"], scaler, dev),
            "history": S["hist"]}
@@ -674,9 +754,10 @@ def train_baseline(out_dir="runs", seed=None, cfg=None, max_epochs=None, early_s
     return res
 
 
-def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False):
+def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False, amp=False):
     """Time training steps on GBA: plain step (baseline) and, if antizigzag, the 3-pass anti-zigzag step.
-    Prints seconds/step, estimated hours/epoch and peak GPU memory."""
+    amp: in float16 mixed precision (see set_amp). Prints seconds/step, estimated hours/epoch (training steps only,
+    without validation) and peak GPU memory."""
     from model.STAEformer import STAEformer
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     d = load_data(); scaler = d["scaler"]; Xtr, Ytr = d["X_train"], d["Y_train"]
@@ -687,6 +768,8 @@ def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False):
     print(f"[benchmark] hyperparameters from {src}", flush=True)
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
     crit = criterion()
+    set_amp(amp)
+    gs = torch.amp.GradScaler(dev.type, enabled=amp)
     n_ep = (len(Xtr) + bs - 1) // bs
 
     def run(kind):
@@ -705,7 +788,7 @@ def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False):
                 err = sum(crit(p, y) for p, y in zip(P, Y)) / 3
                 d1, d2 = P[1][:, 1:-1] - P[0][:, 2:], P[2][:, :-2] - P[1][:, 1:-1]
                 loss = 0.7 * err + 0.3 * 0.5 * (d1.abs() + d2.abs() - (d1 + d2).abs()).mean()
-            opt.zero_grad(); loss.backward(); opt.step()
+            opt.zero_grad(); gs.scale(loss).backward(); gs.step(opt); gs.update()
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             if s >= 2:
@@ -713,11 +796,15 @@ def benchmark(steps=20, batch_size=None, antizigzag=True, multi_gpu=False):
         sec = float(np.mean(ts))
         mem = (max(torch.cuda.max_memory_allocated(g) for g in range(torch.cuda.device_count())) / 1e9
                if dev.type == "cuda" else float("nan"))          # the fullest GPU
-        print(f"[benchmark] {kind:10s} batch {bs}: {sec:.3f} s/step -> {sec * n_ep / 3600:.2f} h/epoch "
+        print(f"[benchmark] {kind:10s} batch {bs} {'float16 AMP' if amp else 'float32'}: {sec:.3f} s/step -> {sec * n_ep / 3600:.2f} h/epoch "
               f"({n_ep} steps), peak GPU memory {mem:.1f} GB", flush=True)
-        return {"kind": kind, "batch": bs, "sec_per_step": sec, "hours_per_epoch": sec * n_ep / 3600, "peak_gb": mem}
+        return {"kind": kind, "batch": bs, "amp": amp, "sec_per_step": sec,
+                "hours_per_epoch": sec * n_ep / 3600, "peak_gb": mem}
 
-    out = [run("baseline")]
-    if antizigzag:
-        out.append(run("antizigzag"))
+    try:
+        out = [run("baseline")]
+        if antizigzag:
+            out.append(run("antizigzag"))
+    finally:
+        set_amp(False)
     return out
